@@ -1,4 +1,15 @@
-.venv
-__pycache__
+# 屏蔽虚拟环境
+.venv/
+
+# 屏蔽数据库和输出
 *.db
+chapters_output/
+
+# 屏蔽大文件和无关文件
+*.pdf
+*.exe
+*.dll
+
+# 屏蔽缓存
+__pycache__/
 .env
