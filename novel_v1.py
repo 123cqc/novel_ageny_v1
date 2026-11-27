@@ -8,7 +8,14 @@ DEFAULT_MODEL = "deepseek-chat"  # 通用对话/写作；推理可用 deepseek-r
 _API_KEY_ENV_NAMES = ("deepseek_api_key", "DEEPSEEK_API_KEY", "DEEKSEEP_API_KEY")
 DB_FILE = "novel.db"
 
+# 正文文风约束：需求要求强制加入正文生成 Prompt
+STYLE_CONSTRAINT = "请用简洁冷峻的文风，多用白描，少用花哨比喻，节奏紧凑。"
+
 _client = None
+
+
+class GoBack(Exception):
+    """用户在任意 input() 环节输入 b 时抛出，用于返回上一步重新选择。"""
 
 
 def _get_deepseek_api_key():
@@ -81,6 +88,56 @@ def get_settings(book_id):
     rows = cursor.fetchall()
     conn.close()
     return "\n".join([f"{row[0]}: {row[1]}" for row in rows])
+
+# 查询 books 表全部书籍，附带已写章数，供启动时的书籍菜单使用
+def get_all_books():
+    """返回 [(id, title, 已写章数), ...]，按 id 排序。"""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        SELECT b.id, b.title,
+               (SELECT COUNT(*) FROM chapters c WHERE c.book_id = b.id) AS written
+        FROM books b
+        ORDER BY b.id
+        """
+    )
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
+
+
+def get_book(book_id):
+    """返回单本书信息 dict：{"id", "title", "written"}，找不到返回 None。"""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        SELECT b.id, b.title,
+               (SELECT COUNT(*) FROM chapters c WHERE c.book_id = b.id) AS written
+        FROM books b
+        WHERE b.id = ?
+        """,
+        (book_id,),
+    )
+    row = cursor.fetchone()
+    conn.close()
+    if not row:
+        return None
+    return {"id": row[0], "title": row[1], "written": row[2]}
+
+
+def get_latest_chapter_num(book_id):
+    """查出某本书已写入的最大章号。还没有章节时返回 0。"""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT MAX(chapter_num) FROM chapters WHERE book_id = ?",
+        (book_id,),
+    )
+    row = cursor.fetchone()
+    conn.close()
+    return int(row[0] or 0)
 
 # 👇 核心魔法：让 AI 阅读刚写的正文，自动提取重要设定和剧情摘要
 def extract_and_summarize(book_id, chapter_text, chapter_num):
@@ -158,7 +215,7 @@ def chat_with_user():
         prompt = f"你是一个专业的小说策划编辑。根据用户的想法，与他探讨小说设定。用户说：{user_input}"
         print(f"编辑: {_call_llm(prompt, temperature=0.7, max_tokens=2048)}")
         
-    return "\\n".join(chat_history) # 把聊过的所有内容拼成一大段文字返回
+    return "\n".join(chat_history) # 把聊过的所有内容拼成一大段文字返回
 
 # 👇 全新的提取函数：根据聊天记录，一次性提取所有设定
 def extract_all_settings(book_id, chat_text):
@@ -212,59 +269,367 @@ def _safe_filename(name):
     return cleaned.strip() or "untitled"
 
 
-def find_book_by_title(title):
-    """按书名查找 books 记录。精确匹配优先，找不到再用模糊匹配。"""
+# ============ 交互输入辅助（统一 b 反悔机制） ============
+def _ask(prompt):
+    """读取单行输入；输入 b 抛出 GoBack，返回上一步。"""
+    value = input(prompt).strip()
+    if value.lower() == "b":
+        raise GoBack()
+    return value
+
+
+def _ask_choice(prompt, valid):
+    """只接受 valid 中选项的单行输入；b 抛出 GoBack。"""
+    while True:
+        value = _ask(prompt)
+        if value in valid:
+            return value
+        print(f"请输入有效选项：{'/'.join(valid)}。")
+
+
+def _read_multiline(prompt):
+    """
+    读取多行文本，单独一行 END 结束。
+    第一行输入 b 视为取消，返回 None（由调用方决定回到哪一步）。
+    """
+    print(prompt)
+    lines = []
+    while True:
+        line = input()
+        if line.strip() == "END":
+            break
+        if not lines and line.strip().lower() == "b":
+            return None
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
+# ============ 细纲 / 正文 / 润色 生成 ============
+def generate_detailed_outline(book, chapter_num):
+    """生成第 chapter_num 章的详细细纲（约 300 字，含起承转合）。"""
+    book_id = book["id"]
+    title = book["title"]
+    chapter_label = f"第{chapter_num}章"
+
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
-    cursor.execute("SELECT id, title, outline FROM books WHERE title = ?", (title,))
-    rows = cursor.fetchall()
-    if not rows:
-        cursor.execute(
-            "SELECT id, title, outline FROM books WHERE title LIKE ?",
-            (f"%{title}%",),
-        )
-        rows = cursor.fetchall()
+    cursor.execute("SELECT outline FROM books WHERE id = ?", (book_id,))
+    row = cursor.fetchone()
     conn.close()
-    return rows
+    if not row:
+        raise ValueError(f"找不到 id={book_id} 的书。")
+
+    outline = row[0]
+    if not outline or outline.strip() in ("", "待完善"):
+        raise ValueError(f"《{title}》还没有可用的总大纲，请先完成设定提取和大纲生成。")
+
+    history_context, settings_text = get_writing_context(book_id, chapter_num)
+    if not settings_text.strip():
+        raise ValueError(f"《{title}》的 settings 表为空，请先提取核心设定。")
+
+    prompt = f"""你是资深网文主编。请【严格】依据下面的【全书总大纲】和【核心设定】，只写【{chapter_label}】的详细细纲。
+
+硬性要求：
+1. 全文大约 300 字（可在 280～350 字之间）。
+2. 必须有清晰的起、承、转、合，并在细纲里用「【起】【承】【转】【合】」四段标出。
+3. 只写{chapter_label}发生的事，不要提前剧透后续大卷高潮。
+4. 人物、世界观、金手指必须和【核心设定】一致，不得另起炉灶。
+5. 直接输出细纲正文，不要前言、不要 Markdown 标题。
+{history_context}
+
+【全书总大纲】
+{outline}
+
+【核心设定】
+{settings_text}
+"""
+
+    print(f"🧠 正在生成{chapter_label}详细细纲...")
+    return _call_llm(prompt, temperature=0.6, max_tokens=1024)
 
 
-def get_latest_chapter_num(book_id):
-    """查出某本书已写入的最大章号。还没有章节时返回 0。"""
+def generate_chapter_content(book, chapter_num, detailed_outline):
+    """根据确认后的细纲生成第 chapter_num 章正文（约 3000 字）。"""
+    book_id = book["id"]
+    chapter_label = f"第{chapter_num}章"
+    next_chapter_label = f"第{chapter_num + 1}章"
+
+    history_context, settings_text = get_writing_context(book_id, chapter_num)
+    if not settings_text.strip():
+        raise ValueError(f"《{book['title']}》的 settings 表为空，请先提取核心设定。")
+
+    prompt = f"""你是网文签约作者。请【严格】根据【{chapter_label}详细细纲】和【核心设定】，撰写{chapter_label}完整正文。
+
+硬性要求：
+1. 篇幅大约 3000 字（可在 2800～3200 字之间），不要写成提纲或摘要。
+2. 必须落实细纲里的起承转合，情节顺序不得擅自改写。
+3. 人物性格、能力、世界观必须符合【核心设定】，专有名词保持一致。
+4. 以场景、动作、对话推进，少空讲设定；结尾留下自然悬念，方便接{next_chapter_label}。
+5. {STYLE_CONSTRAINT}
+6. 直接输出小说正文，不要「{chapter_label}」以外的作者注、字数统计或细纲复述。
+{history_context}
+
+【{chapter_label}详细细纲】
+{detailed_outline}
+
+【核心设定】
+{settings_text}
+"""
+
+    print(f"\n🧠 正在生成{chapter_label}正文（约 3000 字，可能需要一会儿）...")
+    return _call_llm(prompt, temperature=0.8, max_tokens=8192)
+
+
+def polish_draft(book, chapter_num, detailed_outline, draft):
+    """用户提交草稿后，调用大模型按既定文风润色。"""
+    book_id = book["id"]
+    chapter_label = f"第{chapter_num}章"
+    history_context, settings_text = get_writing_context(book_id, chapter_num)
+
+    prompt = f"""你是资深网文编辑。请对下面这份【{chapter_label}】草稿进行润色，使其达到可发布水准。
+
+硬性要求：
+1. 保留原草稿的剧情走向、人物关系与关键情节，不得擅自增删主要事件。
+2. 修正语病与冗余，理顺节奏，让动作与对话更自然。
+3. {STYLE_CONSTRAINT}
+4. 直接输出润色后的完整正文，不要解释、不要输出修改说明或字数统计。
+{history_context}
+
+【本章细纲】
+{detailed_outline}
+
+【核心设定】
+{settings_text}
+
+【待润色草稿】
+{draft}
+"""
+
+    print("✍️ 正在按你提供的草稿进行润色...")
+    return _call_llm(prompt, temperature=0.7, max_tokens=8192)
+
+
+def save_chapter_result(book, chapter_num, detailed_outline, chapter_content):
+    """保存到 Markdown 文件与 chapters 表（已存在则覆盖）。"""
+    book_id = book["id"]
+    title = book["title"]
+    chapter_label = f"第{chapter_num}章"
+
+    output_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chapters_output")
+    os.makedirs(output_dir, exist_ok=True)
+    md_path = os.path.join(
+        output_dir,
+        f"book_{book_id}_ch{chapter_num}_{_safe_filename(title)}.md",
+    )
+    md_text = (
+        f"# {title} · {chapter_label}\n\n"
+        f"## 详细细纲\n\n{detailed_outline}\n\n"
+        f"## 正文\n\n{chapter_content}\n"
+    )
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write(md_text)
+    print(f"\n💾 Markdown 已保存：{md_path}")
+
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT MAX(chapter_num) FROM chapters WHERE book_id = ?",
-        (book_id,),
+        "SELECT id FROM chapters WHERE book_id = ? AND chapter_num = ?",
+        (book_id, chapter_num),
     )
-    row = cursor.fetchone()
+    if cursor.fetchone():
+        cursor.execute(
+            "UPDATE chapters SET summary = ?, content = ? WHERE book_id = ? AND chapter_num = ?",
+            (detailed_outline, chapter_content, book_id, chapter_num),
+        )
+    else:
+        cursor.execute(
+            "INSERT INTO chapters (book_id, chapter_num, summary, content) VALUES (?, ?, ?, ?)",
+            (book_id, chapter_num, detailed_outline, chapter_content),
+        )
+    conn.commit()
     conn.close()
-    return int(row[0] or 0)
+    print(f"✅ 已写入数据库 chapters 表（chapter_num={chapter_num}；summary=细纲，content=正文）")
+    return md_path
 
 
-def confirm_or_edit_outline(ai_outline):
-    """生成细纲后询问用户：直接用 AI 细纲，或自己输入一份。"""
-    choice = input("是否直接使用 AI 的细纲？(Y/N) ").strip().lower()
-    if choice in ("n", "no", "否"):
-        print("请输入你的细纲（输入单独一行 END 结束）：")
-        lines = []
-        while True:
-            line = input()
-            if line.strip() == "END":
-                break
-            lines.append(line)
-        custom = "\n".join(lines).strip()
+# ============ 渐进式干预（Human-in-the-loop）主流程 ============
+_STEP_CHAPTER = "chapter"
+_STEP_OUTLINE = "outline"
+_STEP_CONTENT = "content"
+_STEP_SAVE = "save"
+
+
+def choose_chapter(book):
+    """让用户选择/确认要写的章号；输入 b 返回上一步。"""
+    latest = get_latest_chapter_num(book["id"])
+    default_chapter = latest + 1
+    print(f"\n已选择《{book['title']}》，已写 {book['written']} 章，最新章节为第 {latest} 章。")
+    while True:
+        raw = _ask(f"请输入要生成的章号（直接回车使用默认第 {default_chapter} 章；输入 b 返回上一步）：")
+        if raw == "":
+            return default_chapter
+        try:
+            num = int(raw)
+        except ValueError:
+            print("章号无效，请输入一个正整数。")
+            continue
+        if num < 1:
+            print("章号必须大于等于 1。")
+            continue
+        return num
+
+
+def _reset_chapter_products(ctx):
+    """换章后，之前生成的大纲与正文全部作废。"""
+    ctx["ai_outline"] = None
+    ctx["outline"] = None
+    ctx["ai_content"] = None
+    ctx["content"] = None
+
+
+def _previous_step(step, ctx):
+    """根据当前步骤推断上一步；返回 None 表示已无上一步（回到主菜单）。"""
+    if step == _STEP_CONTENT:
+        return _STEP_OUTLINE
+    if step == _STEP_OUTLINE:
+        return _STEP_CHAPTER if ctx["chapter_from_menu"] else None
+    return None  # _STEP_CHAPTER 的上一步就是主菜单的书单
+
+
+def _handle_outline_step(ctx):
+    """生成细纲 → 打印 → 让用户决定直接使用或自行输入。"""
+    book, chapter_num = ctx["book"], ctx["chapter_num"]
+
+    if ctx["ai_outline"] is None:
+        ctx["ai_outline"] = generate_detailed_outline(book, chapter_num)
+
+    print(f"\n=== 📝 第{chapter_num}章详细细纲 ===")
+    print(ctx["ai_outline"])
+
+    while True:
+        choice = _ask_choice(
+            "请选择：[1] 满意，直接使用   [2] 不满意，我来写/改细纲（输入 b 返回上一步）：",
+            ("1", "2"),
+        )
+        if choice == "1":
+            ctx["outline"] = ctx["ai_outline"]
+            return
+
+        custom = _read_multiline("请输入你的细纲（单独一行 END 结束；输入 b 返回上一步）：")
+        if custom is None:
+            continue  # 取消输入，回到 [1]/[2] 选择
         if not custom:
-            print("未输入内容，仍使用 AI 细纲。")
-            return ai_outline
-        print("\n=== 将使用你提供的细纲 ===")
+            print("细纲为空，请重新选择。")
+            continue
+
+        print("\n=== 📝 将使用你提供的细纲 ===")
         print(custom)
-        return custom
-    return ai_outline
+        ctx["outline"] = custom
+        ctx["ai_content"] = None  # 细纲变了，正文需要重新生成
+        ctx["content"] = None
+        return
 
 
+def _handle_content_step(ctx):
+    """生成正文 → 打印 → 让用户决定直接保存或自行改写草稿后润色。"""
+    book, chapter_num = ctx["book"], ctx["chapter_num"]
+
+    if ctx["ai_content"] is None:
+        ctx["ai_content"] = generate_chapter_content(book, chapter_num, ctx["outline"])
+
+    print(f"\n=== 📖 第{chapter_num}章正文 ===")
+    print(ctx["ai_content"])
+
+    while True:
+        choice = _ask_choice(
+            "请选择：[1] 满意，保存   [2] 不满意，我来改写草稿，你帮我润色（输入 b 返回上一步）：",
+            ("1", "2"),
+        )
+        if choice == "1":
+            ctx["content"] = ctx["ai_content"]
+            return
+
+        draft = _read_multiline("请输入你的草稿（单独一行 END 结束；输入 b 返回上一步）：")
+        if draft is None:
+            continue  # 取消输入，回到 [1]/[2] 选择
+        if not draft:
+            print("草稿为空，请重新选择。")
+            continue
+
+        polished = polish_draft(book, chapter_num, ctx["outline"], draft)
+        print(f"\n=== ✨ 第{chapter_num}章润色后正文 ===")
+        print(polished)
+        ctx["content"] = polished
+        return
+
+
+def run_writing_flow(book, chapter_num=None):
+    """
+    渐进式干预写作主流程。
+
+    - 细纲 →（用户确认/改写）→ 正文 →（用户确认/改写润色）→ 保存。
+    - 任意 input() 环节输入 b，返回上一步重新选择。
+    - chapter_num 为 None 时先让用户选章；给定章号时（如新建后写第 1 章）直接进入细纲。
+    """
+    ctx = {
+        "book": book,
+        "chapter_num": chapter_num,
+        "chapter_from_menu": chapter_num is None,
+        "ai_outline": None,
+        "outline": None,
+        "ai_content": None,
+        "content": None,
+    }
+    step = _STEP_CHAPTER if chapter_num is None else _STEP_OUTLINE
+
+    while True:
+        try:
+            if step == _STEP_CHAPTER:
+                ctx["chapter_num"] = choose_chapter(ctx["book"])
+                ctx["chapter_from_menu"] = True
+                _reset_chapter_products(ctx)
+                step = _STEP_OUTLINE
+
+            elif step == _STEP_OUTLINE:
+                _handle_outline_step(ctx)
+                step = _STEP_CONTENT
+
+            elif step == _STEP_CONTENT:
+                _handle_content_step(ctx)
+                step = _STEP_SAVE
+
+            elif step == _STEP_SAVE:
+                save_chapter_result(ctx["book"], ctx["chapter_num"], ctx["outline"], ctx["content"])
+                print(f"\n🎉 《{ctx['book']['title']}》第{ctx['chapter_num']}章已完成并保存。")
+                return {
+                    "book_id": ctx["book"]["id"],
+                    "chapter_num": ctx["chapter_num"],
+                    "title": ctx["book"]["title"],
+                    "detailed_outline": ctx["outline"],
+                    "chapter_content": ctx["content"],
+                }
+
+        except GoBack:
+            prev = _previous_step(step, ctx)
+            if prev is None:
+                raise  # 已是本流程第一步，交给主菜单处理
+            # 回退时作废下游产物
+            ctx["ai_content"] = None
+            ctx["content"] = None
+            if prev == _STEP_CHAPTER:
+                ctx["chapter_num"] = None
+                ctx["chapter_from_menu"] = True
+                ctx["ai_outline"] = None
+                ctx["outline"] = None
+            elif prev == _STEP_OUTLINE:
+                ctx["outline"] = None  # 保留 ai_outline，供用户重新确认/修改
+            step = prev
+
+
+# ============ 新建书籍流程 ============
 def create_new_book_flow():
-    """菜单 1：新建书籍 → 聊天提取设定 → 生成全书总大纲 → 写第 1 章。"""
-    title = input("请输入书名: ").strip()
+    """新建书籍 → 聊天提取设定 → 生成全书总大纲 → 写第 1 章（走 HITL 流程）。"""
+    title = _ask("请输入书名（输入 b 返回主菜单）：")
     if not title:
         print("书名不能为空。")
         return
@@ -304,221 +669,68 @@ def create_new_book_flow():
     conn.close()
     print("✅ 总大纲已入库。接下来生成第 1 章。")
 
-    generate_outline_and_chapter(book_id, 1)
-
-
-def continue_existing_book_flow():
-    """菜单 2：按书名查找 book_id 和最新章节，续写下一批。"""
-    title = input("请输入要续写的书名: ").strip()
-    if not title:
-        print("书名不能为空。")
-        return
-
-    rows = find_book_by_title(title)
-    if not rows:
-        print(f"数据库里找不到书名包含「{title}」的书。")
-        return
-
-    if len(rows) == 1:
-        book_id, found_title, _outline = rows[0]
-    else:
-        print("找到多本同名/相近的书，请选择：")
-        for i, (bid, t, _) in enumerate(rows, start=1):
-            latest = get_latest_chapter_num(bid)
-            print(f"  {i}. 《{t}》  id={bid}  已写到第 {latest} 章")
-        pick = input("请输入序号: ").strip()
-        try:
-            idx = int(pick) - 1
-            book_id, found_title, _outline = rows[idx]
-        except (ValueError, IndexError):
-            print("序号无效。")
-            return
-
-    latest = get_latest_chapter_num(book_id)
-    next_chapter = latest + 1
-    print(f"\n找到书籍：《{found_title}》，book_id={book_id}，最新章节数={latest}")
-    print(f"即将生成第 {next_chapter} 章。")
-    confirm = input(f"直接生成第 {next_chapter} 章？(Y/N，选 N 可改章号) ").strip().lower()
-    if confirm in ("n", "no", "否"):
-        raw = input("请输入要生成的章号: ").strip()
-        try:
-            next_chapter = int(raw)
-        except ValueError:
-            print("章号无效。")
-            return
-
-    generate_outline_and_chapter(book_id, next_chapter)
-
-
-def generate_outline_and_chapter(book_id, chapter_num):
-    """
-    根据已入库的总大纲 + 核心设定，生成指定章节的详细细纲和正文。
-
-    参数：
-        book_id: 书籍 ID
-        chapter_num: 要生成的章号（例如 1 表示第1章）
-
-    流程：
-    1. 从 books 表读取总大纲
-    2. 从 settings 表读取该书全部核心设定
-    3. 调用大模型生成该章细纲（约 300 字，带起承转合）
-    4. 再调用大模型，用细纲 + 设定生成该章正文（约 3000 字）
-    5. 同时保存到 Markdown 文件 和 chapters 表（含 chapter_num）
-    """
-    chapter_num = int(chapter_num)
-    if chapter_num < 1:
-        raise ValueError("chapter_num 必须是大于等于 1 的整数。")
-
-    chapter_label = f"第{chapter_num}章"  # 动态章节名，例如 第1章、第2章
-    next_chapter_label = f"第{chapter_num + 1}章"
-
-    init_db()  # 确保表结构存在（含 chapters.content 字段）
-
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-
-    # ---------- 第 1 步：查出这本书的总大纲 ----------
-    cursor.execute("SELECT id, title, outline FROM books WHERE id = ?", (book_id,))
-    book_row = cursor.fetchone()
-    if not book_row:
-        conn.close()
-        raise ValueError(f"找不到 book_id={book_id} 的书，请先创建书籍并写入大纲。")
-
-    _, title, outline = book_row
-    if not outline or outline.strip() in ("", "待完善"):
-        conn.close()
-        raise ValueError(f"《{title}》(id={book_id}) 还没有可用的总大纲，请先完成设定提取和大纲生成。")
-
-    conn.close()
-
-    # ---------- 第 2 步：查出所有核心设定（以及上一章摘要，方便接续） ----------
-    # 复用已有函数，格式是「类型: 内容」，每条一行
-    history_context, settings_text = get_writing_context(book_id, chapter_num)
-    if not settings_text.strip():
-        raise ValueError(f"《{title}》(id={book_id}) 的 settings 表为空，请先提取核心设定。")
-
-    print(f"\n📖 开始为《{title}》(id={book_id}) 生成{chapter_label}细纲与正文...")
-    print("—— 已读取总大纲与核心设定 ——")
-
-    # ---------- 第 3 步：生成该章详细细纲（约 300 字，起承转合） ----------
-    outline_prompt = f"""你是资深网文主编。请【严格】依据下面的【全书总大纲】和【核心设定】，只写【{chapter_label}】的详细细纲。
-
-硬性要求：
-1. 全文大约 300 字（可在 280～350 字之间）。
-2. 必须有清晰的起、承、转、合，并在细纲里用「【起】【承】【转】【合】」四段标出。
-3. 只写{chapter_label}发生的事，不要提前剧透后续大卷高潮。
-4. 人物、世界观、金手指必须和【核心设定】一致，不得另起炉灶。
-5. 直接输出细纲正文，不要前言、不要 Markdown 标题。
-{history_context}
-
-【全书总大纲】
-{outline}
-
-【核心设定】
-{settings_text}
-"""
-
-    print(f"🧠 正在生成{chapter_label}详细细纲...")
-    detailed_outline = _call_llm(
-        outline_prompt,
-        temperature=0.6,
-        max_tokens=1024,
-    )
-    print(f"\n=== {chapter_label}详细细纲 ===")
-    print(detailed_outline)
-
-    # ---------- 细纲确认：可直接用 AI 稿，也可换成用户自己的细纲 ----------
-    detailed_outline = confirm_or_edit_outline(detailed_outline)
-
-    # ---------- 第 4 步：根据细纲 + 设定生成该章正文（约 3000 字） ----------
-    chapter_prompt = f"""你是网文签约作者。请【严格】根据【{chapter_label}详细细纲】和【核心设定】，撰写{chapter_label}完整正文。
-
-硬性要求：
-1. 篇幅大约 3000 字（可在 2800～3200 字之间），不要写成提纲或摘要。
-2. 必须落实细纲里的起承转合，情节顺序不得擅自改写。
-3. 人物性格、能力、世界观必须符合【核心设定】，专有名词保持一致。
-4. 以场景、动作、对话推进，少空讲设定；结尾留下自然悬念，方便接{next_chapter_label}。
-5. 语言简洁冷峻，多用白描，少用比喻，节奏紧凑。
-6. 直接输出小说正文，不要「{chapter_label}」以外的作者注、字数统计或细纲复述。
-{history_context}
-
-【{chapter_label}详细细纲】
-{detailed_outline}
-
-【核心设定】
-{settings_text}
-"""
-
-    print(f"\n🧠 正在生成{chapter_label}正文（约 3000 字，可能需要一会儿）...")
-    chapter_content = _call_llm(
-        chapter_prompt,
-        temperature=0.8,
-        max_tokens=8192,  # 中文 3000 字需要足够的生成额度
-    )
-    print(f"\n=== {chapter_label}正文（预览前 200 字） ===")
-    print(chapter_content[:200] + ("..." if len(chapter_content) > 200 else ""))
-    print(f"（正文实际约 {len(chapter_content)} 字）")
-
-    # ---------- 第 5 步：保存到 Markdown 文件 + chapters 表 ----------
-    output_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chapters_output")
-    os.makedirs(output_dir, exist_ok=True)
-    md_path = os.path.join(
-        output_dir,
-        f"book_{book_id}_ch{chapter_num}_{_safe_filename(title)}.md",
-    )
-
-    md_text = (
-        f"# {title} · {chapter_label}\n\n"
-        f"## 详细细纲\n\n{detailed_outline}\n\n"
-        f"## 正文\n\n{chapter_content}\n"
-    )
-    with open(md_path, "w", encoding="utf-8") as f:
-        f.write(md_text)
-    print(f"\n💾 Markdown 已保存：{md_path}")
-
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    # 该章已存在则覆盖，避免重复插入；chapter_num 一并写入 chapters 表
-    cursor.execute(
-        "SELECT id FROM chapters WHERE book_id = ? AND chapter_num = ?",
-        (book_id, chapter_num),
-    )
-    existing = cursor.fetchone()
-    if existing:
-        cursor.execute(
-            "UPDATE chapters SET summary = ?, content = ? WHERE book_id = ? AND chapter_num = ?",
-            (detailed_outline, chapter_content, book_id, chapter_num),
-        )
-    else:
-        cursor.execute(
-            "INSERT INTO chapters (book_id, chapter_num, summary, content) VALUES (?, ?, ?, ?)",
-            (book_id, chapter_num, detailed_outline, chapter_content),
-        )
-    conn.commit()
-    conn.close()
-    print(f"✅ 已写入数据库 chapters 表（chapter_num={chapter_num}；summary=细纲，content=正文）")
-
-    return {
-        "book_id": book_id,
-        "chapter_num": chapter_num,
-        "title": title,
-        "detailed_outline": detailed_outline,
-        "chapter_content": chapter_content,
-        "markdown_path": md_path,
-    }
+    book = get_book(book_id) or {"id": book_id, "title": title, "written": 0}
+    run_writing_flow(book, chapter_num=1)
 
 
 # =========== 主程序入口 ===========
-if __name__ == "__main__":
+def main():
     init_db()
-    print("=== 📚 小说创作 Agent ===")
-    print("1. 新建书籍")
-    print("2. 续写已有书籍")
-    choice = input("请选择（1/2）: ").strip()
 
-    if choice == "1":
-        create_new_book_flow()
-    elif choice == "2":
-        continue_existing_book_flow()
-    else:
-        print("无效选项，请输入 1 或 2。")
+    while True:
+        print("\n=== 📚 小说创作 Agent ===")
+        books = get_all_books()
+        if books:
+            print("请选择要续写的书（输入序号）：")
+            for i, (bid, title, written) in enumerate(books, start=1):
+                print(f"  {i}. {title} - 已写 {written} 章")
+        else:
+            print("（books 表里还没有任何书）")
+        print("  n. 新建书籍")
+        print("  q. 退出")
+
+        raw = input("请输入序号或指令: ").strip().lower()
+
+        if raw in ("q", "quit", "exit"):
+            print("再见。")
+            break
+
+        if raw == "n":
+            try:
+                create_new_book_flow()
+            except GoBack:
+                print("已取消，返回主菜单。")
+            except Exception as e:
+                print(f"⚠️ 新建书籍流程出错：{e}")
+            continue
+
+        if raw == "b" or raw == "":
+            # 主菜单已是第一步，没有更上一步
+            continue
+
+        if not books:
+            print("没有可选的书，请先按 n 新建。")
+            continue
+
+        try:
+            idx = int(raw)
+        except ValueError:
+            print("无效输入，请输入序号、n 或 q。")
+            continue
+
+        if not (1 <= idx <= len(books)):
+            print(f"序号超出范围（1-{len(books)}）。")
+            continue
+
+        bid, title, written = books[idx - 1]
+        book = {"id": bid, "title": title, "written": written}
+        try:
+            run_writing_flow(book)
+        except GoBack:
+            print("已返回主菜单。")
+        except Exception as e:
+            print(f"⚠️ 写作流程出错：{e}")
+
+
+if __name__ == "__main__":
+    main()
